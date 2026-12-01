@@ -119,7 +119,7 @@
 #define FC_CONTACTOR            0 // Board HAS fast-charge contactor hardware
 #define BALANCING_ENABLE        0
 #define PRECHARGE_DELAY         20
-#define GBT_CHARGING            1
+#define GBT_CHARGING            0
 #define CHILLER_TEMP_ON_ABOVE   33      // degC, cooling ON when highest temperature > this
 #define CHILLER_TEMP_OFF_BELOW  33      // degC, cooling OFF when highest temperature < this
 #define shunt_CS

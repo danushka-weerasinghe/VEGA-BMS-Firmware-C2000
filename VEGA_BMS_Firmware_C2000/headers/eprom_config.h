@@ -19,6 +19,10 @@
 #define PARAM_CURRENT_LIMITS   0x02
 #define PARAM_PACK_NUMBER      0x03
 #define PARAM_UPDATE_DATE      0x04
+#define PARAM_LOG_REQUEST      0x10    /* 0xED: send logger pages on 0x35 (byte 1 = page 7..13 or 0xFF) */   // NEW (step 10)
+#define PARAM_EEP_DUMP         0x11    /* 0xED: EEPROM dump on 0x35 pages 14/15 (byte 1 = mode) */           // NEW (step 11)
+#define PARAM_LOG_CLEAR        0x14    /* 0xED: clear logger data (byte 1..2 key C1 EA, byte 3 what) */      // NEW (step 14)
+#define PARAM_EEP_CHECK        0x12    /* 0xED: EEPROM field check (byte 1 = command) */                     // NEW (step 12)
 
 #define CALIB_DUE_CYCLES   10UL      /* pack-equivalents charged without a full charge -> reminder     */
 
@@ -38,6 +42,7 @@ void init_nominal_capacity(void);
 void init_current_limits(void);
 void init_pack_number(void);
 void init_fw_update_date(void);
+void config_init(void);     /* load config record (or take the old values once); replaces the 4 init_*() calls */   // NEW (step 2)
 
 void save_parameter_to_eeprom(void);
 void parse_config_update_cmd(Uint16* rx_data);

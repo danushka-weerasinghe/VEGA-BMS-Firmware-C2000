@@ -15,12 +15,16 @@
 #include "BMS_I2C.h"
 #include "charge_profile.h"
 #include "PDU_matrix.h"
+#include "eeprom_data.h"    /* SOC + energy wear-level logs (soc_eep_*, energy_eep_*) */
+#include "eeprom_core.h"    /* eep_read, EEP_ADDR (old energy addresses, read once) */
 
 #define CHARGING          1
 #define DISCHARGING       0
 #define OPENCCT           2
 #define SOH_WAIT_LIMIT   60                    /*Delay to recalculate SOH in seconds*/
 #define mu                1    /*Coulombic efficiency*/
+#define SOC_JUMP_LIMIT_AH 0.1f /* larger Ah change in one step (50 ms) = glitch (INA229 reset / bad read),
+                                  ignored: 0.1 Ah = 300 A for 1.2 s, far more than one step */
 
 #define START_ACC_ENERGY 111
 #define FRESH_EEPROM_32  0xFFFFFFFF
@@ -35,6 +39,7 @@ float Temp_soc = 0.0f;
 #define FLAG_VALID   0x5A5A
 #define FLAG_INVALID 0x0000
 
+/* old SOC storage (block 0x55 page 2): only read once at the first boot with the SOC log */
 Uint8 ADDR_MAIN_FLAG[2]   = {0x02, 0x00};
 Uint8 ADDR_MAIN_SOC[2]    = {0x02, 0x02};
 Uint8 ADDR_BACKUP_FLAG[2] = {0x02, 0x06};
@@ -56,6 +61,8 @@ void clearEEpage(Uint8 EEPaddress, Uint8 EEPpage);
 void reset_soh(void);
 void calculate_chargeTime(int16 charge_current, float total_capacity, float available_capacity);
 void calculate_chargeTime_GBT(int16 charge_current, float total_capacity, float available_capacity);
+static void soc_read_old(float *soc);
+static Uint32 energy_read_old(void);
 
 /*
  * Typedefs
@@ -96,6 +103,7 @@ static double prev_pack_voltage = 0;
 //uint16_t soc_est;
 static Uint32 chg_energy_acc = 0;
 static Uint32 last_saved_chg_energy = 0;
+static Uint32 energy_saving = 0;            /* value of the energy save in progress */
 float batt_capacity;
 float Ah;
 Uint8 Eeprom_pgaddr[2] = { 0x03, 0x00 };
@@ -105,8 +113,8 @@ Uint8 Eeprom_SOHestaddr1[2] = { 0x02, 0x24 };
 Uint8 Eeprom_SOHestaddr2[2] = { 0x02, 0x29 };
 Uint8 Eeprom_SOCaddr[2] = { 0x00, 0x00 };
 Uint8 Eeprom_STATaddr[2] = { 0x00, 0x00 };
-Uint8 EEPROM_chg_energy_addr [2] = {0x01, 0x4C};
-Uint8 EEPROM_chg_energy_backup_addr [2] = {0x01,0x50};
+Uint8 EEPROM_chg_energy_addr [2] = {0x01, 0x4C};          /* old storage: read once, never written */
+Uint8 EEPROM_chg_energy_backup_addr [2] = {0x01,0x50};    /* old storage: read once, never written */
 Uint8 soh_flag = 0;
 Uint8 Eeprom_page = 0;
 Uint16 Eeprom_soc_index = 0;
@@ -200,80 +208,43 @@ float check_index(uint16_t check1, uint16_t check2, float val1, float val2)
 }
 
 
-
-
-void init_charge_energy(void)
+/* old storage (0x014C main, 0x0150 backup): read once at the first boot with this firmware,
+   same rules as before, without writing the old addresses */
+static Uint32 energy_read_old(void)
 {
+    Uint8  inbuff_chg[4]        = {0xFF, 0xFF, 0xFF, 0xFF};
+    Uint8  inbuff_chg_backup[4] = {0xFF, 0xFF, 0xFF, 0xFF};
     Uint32 chg_energy;
     Uint32 backup_chg_energy;
-    Uint8 inbuff_chg[4];
-    Uint8 inbuff_chg_backup[4];
-    Uint8 writebuff_chg[4] = {0};
 
-    /* --- CHARGED ENERGY INITIALIZATION --- */
-
-    // 1. Read Main Energy Address
-    Status_read = I2CA_ReadFromManyRegs(EEPROM_ADDR,
-                                        &EEPROM_chg_energy_addr[EEP_ADDR_LOC],
-                                        EEP_ADDR_LENGTH,
-                                        inbuff_chg, 4);
+    (void)eep_read(EEP_ADDR(EEPROM_ADDR, EEPROM_chg_energy_addr[0], EEPROM_chg_energy_addr[1]), inbuff_chg, 4);
+    (void)eep_read(EEP_ADDR(EEPROM_ADDR, EEPROM_chg_energy_backup_addr[0], EEPROM_chg_energy_backup_addr[1]), inbuff_chg_backup, 4);
     chg_energy = inbuff_chg[0] | (Uint32)inbuff_chg[1] << 8 | (Uint32)inbuff_chg[2] << 16 | (Uint32)inbuff_chg[3] << 24;
+    backup_chg_energy = inbuff_chg_backup[0] | (Uint32)inbuff_chg_backup[1] << 8 |
+                        (Uint32)inbuff_chg_backup[2] << 16 | (Uint32)inbuff_chg_backup[3] << 24;
 
-    // 2. Read Backup Energy Address
-    Status_read = I2CA_ReadFromManyRegs(EEPROM_ADDR,
-                                        &EEPROM_chg_energy_backup_addr[EEP_ADDR_LOC],
-                                        EEP_ADDR_LENGTH,
-                                        inbuff_chg_backup, 4);
-    backup_chg_energy = inbuff_chg_backup[0] | (Uint32)inbuff_chg_backup[1] << 8 | (Uint32)inbuff_chg_backup[2] << 16 | (Uint32)inbuff_chg_backup[3] << 24;
-
-    // 3. Consistency Check & "Start Value" Logic
     if (backup_chg_energy == FRESH_EEPROM_32)
     {
-        // Case: Backup is empty (Fresh chip). Initialize Main.
-        chg_energy_acc = START_ACC_ENERGY;
-
-        // Prepare buffer to sync backup immediately
-        writebuff_chg[3] = (chg_energy_acc >> 24) & 0xFF;
-        writebuff_chg[2] = (chg_energy_acc >> 16) & 0xFF;
-        writebuff_chg[1] = (chg_energy_acc >> 8) & 0xFF;
-        writebuff_chg[0] = (chg_energy_acc) & 0xFF;
-
-        Status_write = I2CA_WriteToManyRegs(EEPROM_ADDR, EEPROM_chg_energy_backup_addr,
-                                            EEP_ADDR_LENGTH,
-                                            writebuff_chg, 4);
+        return START_ACC_ENERGY;                    /* fresh chip */
     }
-    else if(labs((long)chg_energy - (long)backup_chg_energy) > 12000)
+    if (labs((long)chg_energy - (long)backup_chg_energy) > 12000)
     {
-        // Case: Corruption detected, trust backup.
-        chg_energy_acc = backup_chg_energy;
+        return backup_chg_energy;                   /* main corrupt: trust backup */
     }
-    else
+    return (chg_energy == 0) ? START_ACC_ENERGY : chg_energy;
+}
+
+/* start-up: newest value from the energy log, or the old value once (first boot with this firmware) */
+void init_charge_energy(void)
+{
+    if (!energy_eep_load(&chg_energy_acc))
     {
-        // Case: Normal operation.
-        if (chg_energy == 0)
-        {
-             chg_energy_acc = START_ACC_ENERGY;
-        }
-        else
-        {
-             chg_energy_acc = chg_energy;
-        }
-
-        // Sync logic if needed
-        writebuff_chg[3] = (chg_energy_acc >> 24) & 0xFF;
-        writebuff_chg[2] = (chg_energy_acc >> 16) & 0xFF;
-        writebuff_chg[1] = (chg_energy_acc >> 8) & 0xFF;
-        writebuff_chg[0] = (chg_energy_acc) & 0xFF;
-
-        Status_write = I2CA_WriteToManyRegs(EEPROM_ADDR, EEPROM_chg_energy_backup_addr,
-                                            EEP_ADDR_LENGTH,
-                                            writebuff_chg, 4);
-        DELAY_US(5000);
+        chg_energy_acc = energy_read_old();         /* first boot with this firmware: once */
+        (void)energy_eep_migrate(chg_energy_acc);
     }
 
-    // 4. Initialize Local Structs
-    PDU_getData_local.charged_energy = 0;       // Reset session energy (important for save trigger)
-    PDU_getData_local.charged_energy_acc = chg_energy_acc; // Load total directly
+    PDU_getData_local.charged_energy = 0;           /* reset session energy (save trigger) */
+    PDU_getData_local.charged_energy_acc = chg_energy_acc;
     last_saved_chg_energy = chg_energy_acc;
 }
 
@@ -346,7 +317,7 @@ void calc_soc_soh(double current_value, unsigned int max_cell_voltage,
         tempAh = Ah;
     }
 
-    if (abs(tempAh - Ah) > 0.01)
+    if (fabs(tempAh - Ah) > SOC_JUMP_LIMIT_AH)  /* was abs(): integer, so only jumps >= 1 Ah were caught */
     {
         deltaAh = tempAh - Ah;
         start_Ah -= deltaAh;
@@ -844,7 +815,9 @@ void force_instant_soc_update(float *soc)
 }
 
 
-void soc_init(float *soc)
+/* old SOC storage (block 0x55 page 2, main + backup + flags): read once at the first boot with
+   the SOC log. Same logic as the old soc_init(), sections 1..3. */
+static void soc_read_old(float *soc)
 {
     Uint8 buff[4];
     Uint16 main_flag, backup_flag;
@@ -917,6 +890,17 @@ void soc_init(float *soc)
             *soc = 45.0;
         }
     }
+}
+
+/* start-up: newest SOC from the SOC log, or the old SOC once (first boot with this firmware) */
+void soc_init(float *soc)
+{
+    if (!soc_eep_load(soc))
+    {
+        /* first boot with this firmware: take the SOC from the old address once */
+        soc_read_old(soc);
+        (void)soc_eep_migrate(*soc);
+    }
 
     // ---------------------------------------------------------
     // 4. Initialize Baseline Tracking Variables
@@ -959,90 +943,40 @@ void soc_calc_new(double current_value, unsigned int max_cell_voltage, unsigned 
     // ---------------------------------------------------------
     switch (soc_count)
     {
-        case 2: // Invalidate Main Bank
-            if (pending_backup_save) Write_EEP_16bit(FLAG_INVALID, ADDR_MAIN_FLAG);
-            soc_count++;
-            break;
-
-        case 3: // Write Main SOC (Scaled Integer)
-            if (pending_backup_save) {
+        case 2:  // Start the SOC save (wear-level log, one record)
+            if (pending_backup_save)
+            {
                 confirmed_soc = Temp_soc;
-                Uint16 scaled_soc_int = (Uint16)(confirmed_soc * 100.0f);
-                Write_EEP_16bit(scaled_soc_int, ADDR_MAIN_SOC);
+                (void)soc_eep_save(confirmed_soc);
             }
             soc_count++;
             break;
 
-        case 4: // Validate Main Bank
-            if (pending_backup_save) Write_EEP_16bit(FLAG_VALID, ADDR_MAIN_FLAG);
-            soc_count++;
-            break;
-
-        case 50: // Invalidate Backup Bank
-            if (pending_backup_save) Write_EEP_16bit(FLAG_INVALID, ADDR_BACKUP_FLAG);
-            soc_count++;
-            break;
-
-        case 51: // Write Backup SOC (Scaled Integer)
-            if (pending_backup_save) {
-                Uint16 scaled_soc_int = (Uint16)(confirmed_soc * 100.0f);
-                Write_EEP_16bit(scaled_soc_int, ADDR_BACKUP_SOC);
-            }
-            soc_count++;
-            break;
-
-        case 52: // Validate Backup Bank & Complete Transaction
-            if (pending_backup_save) {
-                Write_EEP_16bit(FLAG_VALID, ADDR_BACKUP_FLAG);
+        case 50: // 2.4 s later: saved and verified? (else it is tried again next cycle)
+            if (pending_backup_save && (soc_eep_poll() == EEP_WL_OK))
+            {
                 confirmed_saved_soc = confirmed_soc;
-                pending_backup_save = 0; // Lower the flag, transaction is complete
+                pending_backup_save = 0;
             }
             soc_count++;
             break;
 
-        case 10:
+        case 10: // Start the energy save (wear-level log, one record)
             if (save_chg_energy_flag)
             {
-                Uint8 write_buff[4];
-                write_buff[3] = (chg_energy_acc >> 24) & 0xFF;
-                write_buff[2] = (chg_energy_acc >> 16) & 0xFF;
-                write_buff[1] = (chg_energy_acc >> 8) & 0xFF;
-                write_buff[0] = (chg_energy_acc) & 0xFF;
-
-                // Write to Main Address
-                Status_write = I2CA_WriteToManyRegs(EEPROM_ADDR, EEPROM_chg_energy_addr,
-                                                    EEP_ADDR_LENGTH, write_buff, 4);
+                energy_saving = chg_energy_acc;
+                (void)energy_eep_save(energy_saving);
             }
             soc_count++;
             break;
 
-        case 11:
-            // Idle tick. We wait 50ms to ensure the Main EEPROM page write is complete.
-            soc_count++;
-            break;
-
-        case 12:
-            if (save_chg_energy_flag)
+        case 60: // 2.5 s later: saved and verified? (else it is tried again next cycle)
+            if (save_chg_energy_flag && (energy_eep_poll() == EEP_WL_OK))
             {
-                Uint8 write_buff[4];
-                write_buff[3] = (chg_energy_acc >> 24) & 0xFF;
-                write_buff[2] = (chg_energy_acc >> 16) & 0xFF;
-                write_buff[1] = (chg_energy_acc >> 8) & 0xFF;
-                write_buff[0] = (chg_energy_acc) & 0xFF;
-
-                // Write to Backup Address
-                Status_write = I2CA_WriteToManyRegs(EEPROM_ADDR, EEPROM_chg_energy_backup_addr,
-                                                    EEP_ADDR_LENGTH, write_buff, 4);
-            }
-            soc_count++;
-            break;
-
-        case 13:
-            if (save_chg_energy_flag)
-            {
-                // Both writes successful. Update tracking and lower the flag.
-                last_saved_chg_energy = chg_energy_acc;
-                save_chg_energy_flag = 0;
+                last_saved_chg_energy = energy_saving;
+                /* changed during the save (more energy, or a 0xEC reset to a lower value,
+                   which wraps to a large number): save again */
+                save_chg_energy_flag = ((chg_energy_acc - last_saved_chg_energy) >= 100) ? 1 : 0;
             }
             soc_count++;
             break;
@@ -1088,6 +1022,7 @@ void soc_calc_new(double current_value, unsigned int max_cell_voltage, unsigned 
 }
 
 
+/* old SOC writer: no longer called (the SOC log replaced it), kept for the soc_soh.h prototype */
 void Write_EEP_16bit(Uint16 flag_val, Uint8 *addr)
 {
     Uint8 buff[2];
@@ -1119,5 +1054,3 @@ Uint16 get_Temp_soc(void)
     safe_val = (Uint16)(confirmed_soc * 100.0f);
     return safe_val;
 }
-
-

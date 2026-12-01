@@ -12,6 +12,11 @@
 #include "PDU_matrix.h"     /* PDU_getData_local.charged_energy_acc (Wh) */
 #include "chiller.h"
 
+#include "eeprom_core.h"    /* eep_write, eep_idle, EEP_ADDR */
+#include "eeprom_data.h"    /* config record (cfg_load, cfg_save, cfg_save_now), eep_health_fill */
+#include "eeprom_service.h" /* logcan_request, dump_request, fhc_request */
+#include "bms_logger.h"     /* logclear_request (step 14) */
+
 
 
 // ---------------------------------------------------------
@@ -148,8 +153,6 @@
 
 #define MAX_RAW_AMP_LIMIT         500     // Do not accept > 500A
 
-#define MAX_RAW_AMP_LIMIT         500     // Do not accept > 500A
-
 // ---------------------------------------------------------
 // FIRMWARE VERSION CONTROL (e.g. BMSA 01 02 A)
 // ---------------------------------------------------------
@@ -196,7 +199,7 @@ int32_t CHARGE_CURRENT_THRESHOLD = DEFAULT_CHARGE_LIMIT;
 int32_t DISCHARGE_CURRENT_THRESHOLD = DEFAULT_DISCHARGE_LIMIT;
 int32_t SC_CURRENT_THRESHOLD = DEFAULT_SC_LIMIT;
 
-// 2. EEPROM Addresses
+// 2. EEPROM Addresses (old storage: read once at the first boot with the config record, never written)
 Uint8 EEPROM_nominal_cap_addr[2] = {0x01, 0x54};
 Uint8 EEPROM_charge_lim_addr[2]    = {0x01, 0x58};
 Uint8 EEPROM_discharge_lim_addr[2] = {0x01, 0x5C};
@@ -225,6 +228,7 @@ volatile Uint8 pack_health_status = 0x00;
 
 // ---------------------------------------------------------
 // INITIALIZATION FUNCTIONS
+// (old storage: called once by config_init() at the first boot with the config record)
 // ---------------------------------------------------------
 
 void init_nominal_capacity(void)
@@ -390,6 +394,86 @@ void init_fw_update_date(void)
 
 
 // ---------------------------------------------------------
+// CONFIG RECORD (EEPROM step 2: one record with CRC, copies A/B)
+// ---------------------------------------------------------
+
+/* copy the RAM config values into a record */
+static void config_to_values(cfg_values_t *v)
+{
+    v->nominal_capacity = nominal_capacity;
+    v->charge_limit     = CHARGE_CURRENT_THRESHOLD;
+    v->discharge_limit  = DISCHARGE_CURRENT_THRESHOLD;
+    v->sc_limit         = SC_CURRENT_THRESHOLD;
+    v->pack_year        = pack_year;
+    v->pack_month       = pack_month;
+    v->pack_serial      = pack_serial;
+    v->fw_year          = fw_update_year;
+    v->fw_month         = fw_update_month;
+    v->fw_day           = fw_update_day;
+}
+
+/* start-up: load the config record, or take the old values once (first boot with this firmware) */
+void config_init(void)
+{
+    cfg_values_t v;
+
+    if (cfg_load(&v) != CFG_EMPTY)
+    {
+        /* record found: still check every value, a bad value -> default + health flag */
+        if ((v.nominal_capacity >= MIN_NOMINAL_CAPACITY) && (v.nominal_capacity <= MAX_NOMINAL_CAPACITY))
+        {
+            nominal_capacity = v.nominal_capacity;
+            capacity_health_status = 0x00;
+        }
+        else
+        {
+            nominal_capacity = DEFAULT_NOMINAL_CAPACITY;
+            capacity_health_status = 0x01;
+        }
+
+        if ((v.charge_limit < 0) && (v.charge_limit >= -((int32_t)MAX_RAW_AMP_LIMIT * 100)) &&
+            (v.discharge_limit > 0) && (v.discharge_limit <= ((int32_t)MAX_RAW_AMP_LIMIT * 100)) &&
+            (v.sc_limit > 0) && (v.sc_limit <= ((int32_t)MAX_RAW_AMP_LIMIT * 100)))
+        {
+            CHARGE_CURRENT_THRESHOLD    = v.charge_limit;
+            DISCHARGE_CURRENT_THRESHOLD = v.discharge_limit;
+            SC_CURRENT_THRESHOLD        = v.sc_limit;
+            currents_health_status = 0x00;
+        }
+        else
+        {
+            CHARGE_CURRENT_THRESHOLD    = DEFAULT_CHARGE_LIMIT;
+            DISCHARGE_CURRENT_THRESHOLD = DEFAULT_DISCHARGE_LIMIT;
+            SC_CURRENT_THRESHOLD        = DEFAULT_SC_LIMIT;
+            currents_health_status = 0x01;
+        }
+
+        pack_year   = v.pack_year;          /* 0x00 = not programmed yet */
+        pack_month  = v.pack_month;
+        pack_serial = v.pack_serial;
+        pack_health_status = ((pack_year >= 0x20) && (pack_year <= 0x50) &&
+                              (pack_month >= 0x01) && (pack_month <= 0x12)) ? 0x00 : 0x01;
+
+        fw_update_year  = v.fw_year;
+        fw_update_month = v.fw_month;
+        fw_update_day   = v.fw_day;
+    }
+    else
+    {
+        /* first boot with this firmware (or both copies bad): take the old values once,
+           with the same checks as before, and store them in the record */
+        init_nominal_capacity();
+        init_current_limits();
+        init_pack_number();
+        init_fw_update_date();
+        config_to_values(&v);
+        (void)cfg_save_now(&v);
+    }
+    pending_eeprom_save_param = 0;          /* record is up to date */
+}
+
+
+// ---------------------------------------------------------
 // CAN MESSAGE PARSER (Runs inside the ISR)
 // ---------------------------------------------------------
 void parse_config_update_cmd(Uint16* rx_data)
@@ -466,78 +550,40 @@ void parse_config_update_cmd(Uint16* rx_data)
             pending_eeprom_save_param = PARAM_UPDATE_DATE; // Trigger save
         }
     }
+    else if (param_index == PARAM_LOG_REQUEST)
+    {
+        logcan_request(rx_data[1] & 0xFF);      /* frames are sent by timer_task_can() */
+    }
+    else if (param_index == PARAM_EEP_DUMP)
+    {
+        /* byte 1 = mode, bytes 2..3 = first page (LE), byte 4 = page count; sent by timer_task_can() */
+        dump_request(rx_data[1] & 0xFF, (rx_data[2] & 0xFF) | ((rx_data[3] & 0xFF) << 8), rx_data[4] & 0xFF);
+    }
+    else if (param_index == PARAM_LOG_CLEAR)
+    {
+        logclear_request(rx_data[1] & 0xFF, rx_data[2] & 0xFF, rx_data[3] & 0xFF);   /* done in history_task() */
+    }
+    else if (param_index == PARAM_EEP_CHECK)
+    {
+        fhc_request(rx_data[1] & 0xFF, rx_data[2] & 0xFF);     /* the check runs in the main loop */
+    }
 }
 
+/* main loop: save the whole config record (both copies, older one first) through the write queue */
 void save_parameter_to_eeprom(void)
 {
-    if (pending_eeprom_save_param == PARAM_NOMINAL_CAPACITY)
+    cfg_values_t v;
+
+    if (!eep_idle())
     {
-        Uint8 tx_bytes[4];
-
-        tx_bytes[0] = nominal_capacity & 0xFF;
-        tx_bytes[1] = (nominal_capacity >> 8) & 0xFF;
-        tx_bytes[2] = (nominal_capacity >> 16) & 0xFF;
-        tx_bytes[3] = (nominal_capacity >> 24) & 0xFF;
-
-        I2CA_WriteToManyRegs(EEPROM_ADDR, &EEPROM_nominal_cap_addr[EEP_ADDR_LOC], EEP_ADDR_LENGTH, tx_bytes, 4);
-        DELAY_US(10000);
+        return;                             /* EEPROM busy: try again on the next loop pass */
     }
-    else if (pending_eeprom_save_param == PARAM_CURRENT_LIMITS)
+    pending_eeprom_save_param = 0;          /* clear first: a CAN change during the copy sets it again */
+    config_to_values(&v);
+    if (cfg_save(&v) != CFG_OK)
     {
-        Uint8 tx_chg[4], tx_dsg[4], tx_sc[4];
-
-        tx_chg[0] = (Uint32)CHARGE_CURRENT_THRESHOLD & 0xFF;
-        tx_chg[1] = ((Uint32)CHARGE_CURRENT_THRESHOLD >> 8) & 0xFF;
-        tx_chg[2] = ((Uint32)CHARGE_CURRENT_THRESHOLD >> 16) & 0xFF;
-        tx_chg[3] = ((Uint32)CHARGE_CURRENT_THRESHOLD >> 24) & 0xFF;
-
-        tx_dsg[0] = (Uint32)DISCHARGE_CURRENT_THRESHOLD & 0xFF;
-        tx_dsg[1] = ((Uint32)DISCHARGE_CURRENT_THRESHOLD >> 8) & 0xFF;
-        tx_dsg[2] = ((Uint32)DISCHARGE_CURRENT_THRESHOLD >> 16) & 0xFF;
-        tx_dsg[3] = ((Uint32)DISCHARGE_CURRENT_THRESHOLD >> 24) & 0xFF;
-
-        tx_sc[0] = (Uint32)SC_CURRENT_THRESHOLD & 0xFF;
-        tx_sc[1] = ((Uint32)SC_CURRENT_THRESHOLD >> 8) & 0xFF;
-        tx_sc[2] = ((Uint32)SC_CURRENT_THRESHOLD >> 16) & 0xFF;
-        tx_sc[3] = ((Uint32)SC_CURRENT_THRESHOLD >> 24) & 0xFF;
-
-        I2CA_WriteToManyRegs(EEPROM_ADDR, &EEPROM_charge_lim_addr[EEP_ADDR_LOC], EEP_ADDR_LENGTH, tx_chg, 4);
-        DELAY_US(10000);
-
-        I2CA_WriteToManyRegs(EEPROM_ADDR, &EEPROM_discharge_lim_addr[EEP_ADDR_LOC], EEP_ADDR_LENGTH, tx_dsg, 4);
-        DELAY_US(10000);
-
-        I2CA_WriteToManyRegs(EEPROM_ADDR, &EEPROM_sc_lim_addr[EEP_ADDR_LOC], EEP_ADDR_LENGTH, tx_sc, 4);
-        DELAY_US(10000);
+        pending_eeprom_save_param = 0xFF;   /* not queued: try again */
     }
-    else if (pending_eeprom_save_param == PARAM_PACK_NUMBER)
-    {
-        Uint8 tx_bytes[4];
-
-        tx_bytes[0] = pack_year;
-        tx_bytes[1] = pack_month;
-
-        tx_bytes[2] = pack_serial & 0xFF;         // Low Byte
-        tx_bytes[3] = (pack_serial >> 8) & 0xFF;  // High Byte
-
-        I2CA_WriteToManyRegs(EEPROM_ADDR, &EEPROM_pack_num_addr[EEP_ADDR_LOC], EEP_ADDR_LENGTH, tx_bytes, 4);
-        DELAY_US(10000);
-    }
-
-    else if (pending_eeprom_save_param == PARAM_UPDATE_DATE)
-    {
-        Uint8 tx_bytes[4];
-
-        tx_bytes[0] = fw_update_year;
-        tx_bytes[1] = fw_update_month;
-        tx_bytes[2] = fw_update_day;
-        tx_bytes[3] = 0x00; // Padding to align memory block
-
-        I2CA_WriteToManyRegs(EEPROM_ADDR, &EEPROM_update_date_addr[EEP_ADDR_LOC], EEP_ADDR_LENGTH, tx_bytes, 4);
-        DELAY_US(10000);
-    }
-
-    pending_eeprom_save_param = 0;
 }
 
 
@@ -643,17 +689,13 @@ void broadcast_eeprom_data_over_can(void)
 
     else if (mux_state == 6)
     {
-        // --- MUX PAGE 5: FIRMWARE UPDATE DATE ---
+        // --- MUX PAGE 6: FAULTS + EEPROM HEALTH ---
         canMap.msg[CAN_OBJ_9].sendData[0] = 0x06; // Mux ID
 
         canMap.msg[CAN_OBJ_9].sendData[1] = pump_fault_code & 0xFF;     // chiller pump fault: 0 none, 1 dry run, 2 no feedback, 3 CAN pump error
         canMap.msg[CAN_OBJ_9].sendData[2] = chiller_fault_code & 0xFF;   //
 
-        canMap.msg[CAN_OBJ_9].sendData[3] = 0x00;
-        canMap.msg[CAN_OBJ_9].sendData[4] = 0x00;
-        canMap.msg[CAN_OBJ_9].sendData[5] = 0x00;
-        canMap.msg[CAN_OBJ_9].sendData[6] = 0x00;
-        canMap.msg[CAN_OBJ_9].sendData[7] = 0x00;
+        eep_health_fill(&canMap.msg[CAN_OBJ_9].sendData[3]);   /* bytes 3..7: EEPROM health (scan, config, flags, bad pages, failed writes) */
 
         mux_state = 1;
     }
@@ -734,7 +776,7 @@ static void wr_rec(Uint8 *addr, Uint32 v)
     crc = crc16(b, 4);
     b[4] = crc & 0xFF;
     b[5] = (crc >> 8) & 0xFF;
-    I2CA_WriteToManyRegs(EEPROM_ADDR, &addr[EEP_ADDR_LOC], EEP_ADDR_LENGTH, b, REC_LEN);
+    (void)eep_write(EEP_ADDR(EEPROM_ADDR, addr[0], addr[1]), b, REC_LEN, 0);   /* queued + verified */
 }
 
 void calib_init(void)

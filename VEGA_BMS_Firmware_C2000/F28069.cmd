@@ -138,8 +138,8 @@ SECTIONS
 {
 
    /* Allocate program areas: */
-   .cinit              : > FLASHA,     PAGE = 0
-   .pinit              : > FLASHA,     PAGE = 0
+   .cinit              : > FLASHD,     PAGE = 0
+   .pinit              : > FLASHD,     PAGE = 0
    .text               : > FLASHA,     PAGE = 0
    codestart           : > BEGIN,      PAGE = 0
 
@@ -172,8 +172,8 @@ SECTIONS
 
    /* Initalized sections to go in Flash */
    /* For SDFlash to program these, they must be allocated to page 0 */
-   .econst             : > FLASHA,     PAGE = 0
-   .switch             : > FLASHA,     PAGE = 0
+   .econst             : > FLASHD,     PAGE = 0
+   .switch             : > FLASHD,     PAGE = 0
 
    /* Allocate IQ math areas: */
    IQmath              : > FLASHA,     PAGE = 0            /* Math Code */

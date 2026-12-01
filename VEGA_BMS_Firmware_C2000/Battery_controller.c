@@ -31,6 +31,10 @@
 #include "GBT_data.h"
 #include <soc_error_check.h>
 
+#include "eeprom_core.h"    /* eep_scan_init, eep_task */
+#include "bms_logger.h"     /* logger_init, logger_task, logger_input_t, logstore_*, history_* */
+#include "eeprom_service.h" /* fhc_init, fhc_task, logcan_fill, fhc_fill, dump_fill, DUMP_FRAMES_PER_PASS */
+
 Uint16 count;
 
 //
@@ -155,6 +159,7 @@ Uint16 read_flag(Uint8 flag_status);
 void resetBMS(void);
 void update_BMS(void);
 void setDebugCMD();
+static void logger_update(void);    /* EEPROM: fills the logger inputs every main loop pass */
 int16 voltageBuff[100];
 int16 temperature;
 
@@ -351,13 +356,16 @@ void main(void)
     PDU_setData_local.contactor_on = 0;
     PDU_setData_local.contactor_on_inverse = 0;
 
-    init_nominal_capacity();
+    eep_scan_init();        /* first boot: tests the blank EEPROM pages (about 2 min); else loads the bad-page map */
+    fhc_init();             /* repairs a page left by a power loss during a field check */
+    config_init();          /* capacity, limits, pack no., FW date (old addresses read once on the first boot) */
     soc_init(&(Controller.SOC_value));
     init_charge_energy();
-    init_current_limits();
-    init_pack_number();
-    init_fw_update_date();
-    calib_init();          /* after init_charge_energy() and init_nominal_capacity() */
+    calib_init();           /* after init_charge_energy() and config_init() */
+    logger_init();          /* data logger */
+    logstore_load();        /* stored summary + error table */
+    history_init();         /* newest trip / event record */
+
 #if defined(ETX_10_kWH)
     soc_err_init(&soc_err, &SOC_ERR_CFG_ETX10_LFP_REPT135);
     soc_err_last_tick = CpuTimer0.InterruptCount;
@@ -373,10 +381,18 @@ void main(void)
 
     for (;;)
     {
+        eep_task();                         /* EEPROM write queue, one verified write at a time */
+
         if (pending_eeprom_save_param != 0)
         {
-            save_parameter_to_eeprom(); // Safely executes the 10ms delay here
+            save_parameter_to_eeprom();     /* queues the config record (no more 10 ms delay) */
         }
+
+        logger_update();                    /* logger (extremes, errors, trips) */
+        logstore_task();                    /* saves summary at trip end, every 10 / 60 min */
+        history_task();                     /* saves finished trips and error events */
+        fhc_task(((bms_opMode != contactor_closed) && (bms_opMode != fast_charging)) ? 1U : 0U);   /* field check on request */
+
         testVar = temp_board[testStat++] + (temp_board[testStat++] << 8);
         if (hv_reset_set)
         {
@@ -582,6 +598,35 @@ void main(void)
     }
 }
 //end of the main
+
+/* EEPROM: fill the logger inputs from the BMS data and update the logger (every main loop pass) */
+static void logger_update(void)
+{
+    logger_input_t in;
+
+    in.valid            = (first_data_cycle_ok != 0) ? 1U : 0U;
+    in.temp_max         = Controller.highest_temp;
+    in.temp_max_id      = Controller.highest_temp_id;
+    in.temp_min         = Controller.lowest_temp;
+    in.temp_min_id      = Controller.lowest_temp_id;
+    in.cell_max_mv      = Controller.highest_cell_volt / 10U;   /* Controller: 0.1 mV -> logger: mV */
+    in.cell_max_id      = Controller.highest_cell_id;
+    in.cell_min_mv      = Controller.lowest_cell_volt / 10U;
+    in.cell_min_id      = Controller.lowest_cell_id;
+    in.current_ca       = Current_value;                        /* A x 100, + = discharge */
+    in.soc_x100         = (Controller.SOC_value > 0.0f) ? (Uint16)(Controller.SOC_value * 100.0f) : 0U;
+    in.odo              = PDU_setData_local.odo_value.all;      /* 0x41, km */
+    in.contactor_closed = ((bms_opMode == contactor_closed) || (bms_opMode == fast_charging)) ? 1U : 0U;
+    in.charging         = (PDU_setData_local.fixSetS.bit.charger_connected || (bms_opMode == fast_charging)) ? 1U : 0U;
+    in.chiller_on       = chillerCtrl_data.comp_status;
+    in.pack_err_bits    = PDU_getData_local.fixSetG.all;
+    in.trip_cause       = (Uint16)trip_cause;
+    in.chiller_fault    = chiller_fault_code;
+    in.pump_fault       = pump_fault_code;
+
+    logger_task(&in);
+}
+
 void SYS_CONFIG()
 {
     InitFlash();
@@ -2384,6 +2429,34 @@ void BMS_can_data()
 }
 
 /*
+ * Function Name    : dump_send_burst
+ * Description      : EEPROM dump: up to DUMP_FRAMES_PER_PASS frames on 0x35 (CAN_OBJ_9),
+ *                    each one after the mailbox has sent the previous frame
+ */
+static void dump_send_burst(void)
+{
+    Uint16 n, t;
+    Uint16 allowed = ((bms_opMode != contactor_closed) && (bms_opMode != fast_charging)) ? 1U : 0U;
+
+    for (n = 0U; n < DUMP_FRAMES_PER_PASS; n++)
+    {
+        for (t = 0U; (t < 100U) && ECanaRegs.CANTRS.bit.TRS9; t++)
+        {
+            DELAY_US(10);                       /* wait for the last frame, max 1 ms */
+        }
+        if (ECanaRegs.CANTRS.bit.TRS9)
+        {
+            break;                              /* not sent (no ACK / bus off): try on the next pass */
+        }
+        if (!dump_fill(canMap.msg[CAN_OBJ_9].sendData, allowed))
+        {
+            break;                              /* nothing to send now */
+        }
+        CAN_sendMessage(CAN_OBJ_9, NOMINAL_DLC, canMap.msg[CAN_OBJ_9].sendData);
+    }
+}
+
+/*
  * Function Name    : timer_task_can
  * Description      : can data send task
  */
@@ -2480,14 +2553,24 @@ void timer_task_can()
 //    ECanaShadow.CANTRS.all = 0x00000000;
     loop_counter_x++;
 
+    /* 0x35 (CAN_OBJ_9): one user per pass, in this priority */
     if (loop_counter_x % 10 == 0)
     {
-        broadcast_eeprom_data_over_can();
-
+        broadcast_eeprom_data_over_can();       /* pages 1..6, every 1 s (unchanged) */
         LED3_TGL;
-
     }
-
+    else if (logcan_fill(canMap.msg[CAN_OBJ_9].sendData))
+    {
+        CAN_sendMessage(CAN_OBJ_9, NOMINAL_DLC, canMap.msg[CAN_OBJ_9].sendData);   /* EEPROM: logger pages 7..13 on request */
+    }
+    else if (fhc_fill(canMap.msg[CAN_OBJ_9].sendData))
+    {
+        CAN_sendMessage(CAN_OBJ_9, NOMINAL_DLC, canMap.msg[CAN_OBJ_9].sendData);   /* EEPROM: field check pages 16/17/18 */
+    }
+    else
+    {
+        dump_send_burst();                      /* EEPROM: dump pages 14/15 on request */
+    }
 }
 
 /*
@@ -2699,7 +2782,7 @@ void contactor_operator()
     if ((Controller.highest_temp > HIGHEST_TEMPERATURE_LIMIT) && (Controller.highest_temp < 100))
     {
 
-        if ( ((ot_trip_delay_count > 120) || (bms_opMode != contactor_closed) || (bms_opMode != fast_charging) ) && (Controller.highest_temp > TEMPERATURE_CUTOFF) )
+        if ( ((ot_trip_delay_count > 120) || ((bms_opMode != contactor_closed) && (bms_opMode != fast_charging)) ) && (Controller.highest_temp > TEMPERATURE_CUTOFF) )
         {
             trip_cause = hi_t_error;
             bms_opMode = error;
@@ -2738,7 +2821,7 @@ void contactor_operator()
 
     if (Current_value > DISCHARGE_CURRENT_THRESHOLD)
     {
-        if ((oc_trip_delay_count > 100) || (bms_opMode != contactor_closed) || (bms_opMode != fast_charging)  || (Current_value > SC_CURRENT_THRESHOLD))
+        if ((oc_trip_delay_count > 100) || ((bms_opMode != contactor_closed) && (bms_opMode != fast_charging)) || (Current_value > SC_CURRENT_THRESHOLD))
         {
             bms_opMode = error;
             PDU_getData_local.fixSetG.bit.batt_current_error = 1;
@@ -2756,7 +2839,7 @@ void contactor_operator()
     }
     else if (Current_value < CHARGE_CURRENT_THRESHOLD)
     {
-        if ((oc_trip_delay_count > 100) || (bms_opMode != contactor_closed) || (bms_opMode != fast_charging)  )
+        if ((oc_trip_delay_count > 100) || ((bms_opMode != contactor_closed) && (bms_opMode != fast_charging)) )
         {
             bms_opMode = error;
             PDU_getData_local.fixSetG.bit.batt_current_error = 1;
