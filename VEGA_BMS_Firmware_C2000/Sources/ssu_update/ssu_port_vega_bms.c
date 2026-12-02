@@ -32,15 +32,13 @@
 #include "ssu_port_vega_bms.h"
 
 /* ------------------------------------------------------------------ config */
-#define SSU_MB_TX_ACK       0u
-#define SSU_MB_TX_PROG      1u
-static const uint16_t rx_mb[] = { 13u, 8u, 7u, 6u, 5u, 2u };   /* highest first */
 #define SSU_RX_MB_COUNT     (sizeof(rx_mb) / sizeof(rx_mb[0]))
-#define SSU_RX_MASK         ((1UL << 13) | (1UL << 8) | (1UL << 7) | (1UL << 6) | \
-                             (1UL << 5) | (1UL << 2))
 
 #define SSU_CPU_MHZ         90UL          /* SYSCLKOUT, CpuTimer0 clock         */
 #define SSU_T0_PERIOD_MS    50UL          /* ConfigCpuTimer(&CpuTimer0, 90, 50000) */
+
+#define TX_SPIN_MAX 100000UL                 /* ~10 ms at 90 MHz; 4 bytes at 115200 take ~0.35 ms */
+
 
 /* Safety check before APPLY (current measurement stops for ~5 s):
  * refuse while the contactors are closed / fast charging, or while more than
@@ -55,7 +53,6 @@ extern int16 Current_value;               /* Battery_controller.c, A x 100 */
 /* eCAN MSGID / LAM bits */
 #define MSGID_IDE           0x80000000UL
 #define MSGID_AME           0x40000000UL
-#define LAM_TYPE_BITS       0x00070000UL  /* types 0..7 accepted, filtered in software */
 
 /* ------------------------------------------------------------------ helpers */
 static volatile struct MBOX *mbox(uint16_t n)
@@ -78,100 +75,54 @@ static uint32_t millis(void)
 }
 
 /* ------------------------------------------------------------------ CAN */
-static void can_setup_mbox(uint16_t n, uint32_t msgid, uint16_t rx)
-{
-    uint32_t bit = 1UL << n;
-
-    ECanaRegs.CANME.all &= ~bit;                    /* disable before MSGID write */
-    mbox(n)->MSGID.all   = msgid;
-    mbox(n)->MSGCTRL.all = rx ? 0UL : 8UL;          /* TX: DLC 8 */
-    mbox(n)->MDL.all     = 0UL;
-    mbox(n)->MDH.all     = 0UL;
-    if (rx) {
-        (&ECanaLAMRegs.LAM0 + n)->all = LAM_TYPE_BITS;   /* LAMI = 0: IDE must match */
-        ECanaRegs.CANMD.all  |= bit;                /* receive                    */
-        ECanaRegs.CANOPC.all |= bit;                /* full -> next mailbox (FIFO) */
-        ECanaRegs.CANMIL.all |= bit;                /* ECAN1INTA, like the BMS RX  */
-        ECanaRegs.CANMIM.all |= bit;                /* interrupt on receive        */
-    } else {
-        ECanaRegs.CANMD.all  &= ~bit;               /* transmit                   */
-        ECanaRegs.CANMIM.all &= ~bit;               /* no TX interrupt: polled     */
-    }
-    ECanaRegs.CANME.all |= bit;
-}
 
 static void can_send(uint32_t id, const uint16_t *d, uint16_t dlc)
 {
-    uint16_t n = (id == SSU_ID_PROGRESS) ? SSU_MB_TX_PROG : SSU_MB_TX_ACK;
-    uint32_t bit = 1UL << n;
+    const uint32_t bit = 1UL << SSU_MB_TX;
+    volatile struct MBOX *m = mbox(SSU_MB_TX);
     uint16_t b[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    uint16_t i;
+    uint16_t i, st;
     uint32_t t0;
+    volatile uint32_t v;
 
     for (i = 0; i < dlc && i < 8u; i++)
         b[i] = d[i] & 0xFFu;
 
-    /* the previous frame of this mailbox must be gone (normally it is) */
-    t0 = millis();
-    while ((ECanaRegs.CANTRS.all & bit) != 0UL) {
-        if ((uint32_t)(millis() - t0) > 20UL) {     /* no bus / no ACK on the bus */
-            ECanaRegs.CANTRR.all = bit;             /* cancel it                  */
-            break;
-        }
-    }
-    ECanaRegs.CANTA.all = bit;                      /* clear our TA (write 1)      */
-
-    mbox(n)->MSGCTRL.all = (uint32_t)(dlc & 0xFu);
-    /* byte order as the BMS uses it: MDL.byte.BYTE0 = first byte on the bus */
-    mbox(n)->MDL.all = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
-                       ((uint32_t)b[2] << 8)  |  (uint32_t)b[3];
-    mbox(n)->MDH.all = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) |
-                       ((uint32_t)b[6] << 8)  |  (uint32_t)b[7];
-    ECanaRegs.CANTRS.all = bit;                     /* request transmission        */
-
-    /* wait until sent, so ACK and progress frames leave in order */
-    t0 = millis();
+    t0 = millis();                                  /* the previous frame (or its abort) must be gone */
     while ((ECanaRegs.CANTRS.all & bit) != 0UL) {
         if ((uint32_t)(millis() - t0) > 20UL) {
             ECanaRegs.CANTRR.all = bit;
             break;
         }
     }
-}
+    ECanaRegs.CANTA.all = bit; /* clear our TA (write 1) */
 
-/* Read every pending update frame, oldest first. Interrupts must be off. */
-static void can_drain(void)
-{
-    uint16_t k, i, d[8];
-    uint32_t rmp, mdl, mdh;
-    volatile struct MBOX *m;
+    st = __disable_interrupts(); /* ACK or PROGRESS: switch the ID */
+    EALLOW;
+    v = ECanaRegs.CANME.all;
+    v &= ~bit;
+    ECanaRegs.CANME.all = v;
+    m->MSGID.all = MSGID_IDE | id;
+    v = ECanaRegs.CANME.all;
+    v |= bit;
+    ECanaRegs.CANME.all = v;
+    EDIS;
+    __restore_interrupts(st);
 
-    for (;;) {
-        rmp = ECanaRegs.CANRMP.all & SSU_RX_MASK;
-        if (rmp == 0UL)
-            return;
-        /* the eCAN fills matching mailboxes from the highest number down, so
-         * reading from the highest down keeps the arrival order */
-        for (k = 0; k < SSU_RX_MB_COUNT; k++) {
-            uint16_t n = rx_mb[k];
-            uint32_t bit = 1UL << n;
-            uint32_t id;
-            uint16_t dlc;
-            if ((rmp & bit) == 0UL)
-                continue;
-            m   = mbox(n);
-            id  = m->MSGID.all & 0x1FFFFFFFUL;      /* received ID (mask in use) */
-            dlc = (uint16_t)(m->MSGCTRL.all & 0xFUL);
-            if (dlc > 8u)
-                dlc = 8u;                           /* DLC 9..15 means 8 bytes */
-            mdl = m->MDL.all;
-            mdh = m->MDH.all;
-            ECanaRegs.CANRMP.all = bit;             /* release THIS mailbox only */
-            for (i = 0; i < 4u; i++) {
-                d[i]      = (uint16_t)((mdl >> (24u - 8u * i)) & 0xFFUL);
-                d[i + 4u] = (uint16_t)((mdh >> (24u - 8u * i)) & 0xFFUL);
-            }
-            SSU_onCanRx(id, d, dlc);
+    m->MSGCTRL.all = (uint32_t) (dlc & 0xFu);
+    m->MDL.all = ((uint32_t) b[0] << 24) | ((uint32_t) b[1] << 16)
+            | ((uint32_t) b[2] << 8) | (uint32_t) b[3];
+    m->MDH.all = ((uint32_t) b[4] << 24) | ((uint32_t) b[5] << 16)
+            | ((uint32_t) b[6] << 8) | (uint32_t) b[7];
+    ECanaRegs.CANTRS.all = bit; /* request transmission */
+
+    t0 = millis(); /* wait until sent: ACK / PROGRESS stay in order */
+    while ((ECanaRegs.CANTRS.all & bit) != 0UL)
+    {
+        if ((uint32_t) (millis() - t0) > 20UL)
+        {
+            ECanaRegs.CANTRR.all = bit;
+            break;
         }
     }
 }
@@ -199,30 +150,36 @@ static void hal_rx_flush(void)
         (void)SciaRegs.SCIRXBUF.all;
 }
 
+
+
 static void hal_send(const uint16_t *buf, uint16_t len)
 {
     uint16_t i, st;
+    uint32_t spin;
 
-    DELAY_US(BMSB_TX_GAP_US);                       /* bus quiet before a command:
-                                                       the shunt bootloader ignores
-                                                       bytes in its first 150 us */
+    DELAY_US(BMSB_TX_GAP_US);                /* bus quiet before a command */
     de_tx();
-    DELAY_US(5);                                    /* transceiver enable time */
+    DELAY_US(5);                             /* transceiver enable time */
     for (i = 0; i < len; i++) {
-        while (SciaRegs.SCIFFTX.bit.TXFFST >= 4) { }    /* 4-deep TX FIFO */
+        for (spin = 0; SciaRegs.SCIFFTX.bit.TXFFST >= 4; )
+            if (++spin > TX_SPIN_MAX) goto tx_fail;
         SciaRegs.SCITXBUF = buf[i] & 0xFFu;
     }
-    while (SciaRegs.SCIFFTX.bit.TXFFST != 0) { }
+    for (spin = 0; SciaRegs.SCIFFTX.bit.TXFFST != 0; )
+        if (++spin > TX_SPIN_MAX) goto tx_fail;
 
-    /* The shunt answers 100 us after our last stop bit: release the line in
-     * time and drop the one garbage byte the floating line may produce. No
-     * interrupt may delay this part (~110 us max). */
-    st = __disable_interrupts();
-    while (SciaRegs.SCICTL2.bit.TXEMPTY == 0) { }   /* last stop bit out */
+    st = __disable_interrupts();             /* release the line in time for the 100 us answer */
+    for (spin = 0; SciaRegs.SCICTL2.bit.TXEMPTY == 0; )
+        if (++spin > TX_SPIN_MAX) break;     /* never hang with interrupts off */
     de_rx();
     DELAY_US(20);
     hal_rx_flush();
     __restore_interrupts(st);
+    return;
+
+tx_fail:
+    de_rx();                                 /* release the bus; BMSB then times out -> result 0x14 LINK */
+    hal_rx_flush();
 }
 
 static int16_t hal_recv(uint32_t timeout_ms)
@@ -256,6 +213,8 @@ static void before_flash(void)
 
     SciaRegs.SCICTL1.bit.RXENA = 1;
     SciaRegs.SCICTL1.bit.TXENA = 1;
+    SciaRegs.SCIFFTX.bit.TXFIFOXRESET = 0;
+    SciaRegs.SCIFFTX.bit.TXFIFOXRESET = 1;   /* C2000_SCI_int() leaves the TX FIFO held in reset (SCIFFTX = 0xC000) */
     SciaRegs.SCIFFRX.bit.RXFIFORESET = 0;
     SciaRegs.SCIFFRX.bit.RXFIFORESET = 1;
     hal_rx_flush();
@@ -269,6 +228,7 @@ static void after_flash(void)
 
     de_rx();
     SciaRegs.SCICTL1.bit.TXENA = 0;                 /* as RS485_Write() leaves it  */
+    SciaRegs.SCIFFTX.bit.TXFIFOXRESET = 0;
 
     t0 = t_quiet = millis();                        /* wait for >= 5 ms of silence */
     while ((uint32_t)(millis() - t_quiet) < 5UL &&
@@ -306,31 +266,29 @@ static const SSU_Config ssu_cfg = { can_send, safe_to_flash, before_flash, after
 /* ------------------------------------------------------------------ API */
 void SSU_portInit(void)
 {
-    uint16_t k, st;
-    const uint32_t rx_id = MSGID_IDE | MSGID_AME | SSU_CAN_ID(0);   /* 0x007C84 + mask */
-
     BMSB_init(&hal);
     SSU_init(&ssu_cfg);
-
-    st = __disable_interrupts();
-    EALLOW;
-    can_setup_mbox(SSU_MB_TX_ACK,  MSGID_IDE | SSU_ID_ACK, 0);
-    can_setup_mbox(SSU_MB_TX_PROG, MSGID_IDE | SSU_ID_PROGRESS, 0);
-    for (k = 0; k < SSU_RX_MB_COUNT; k++)
-        can_setup_mbox(rx_mb[k], rx_id, 1);
-    EDIS;
-    __restore_interrupts(st);
 }
 
-void SSU_portCanIsrHook(void)
-{
-    can_drain();            /* already inside the ISR: interrupts are off */
-}
 
 void SSU_portTask(void)
 {
-    uint16_t st = __disable_interrupts();
-    can_drain();            /* frames that arrived while the ISR was not running */
-    __restore_interrupts(st);
     SSU_task();
+}
+
+/* Called from ecan1_inta_isr() for CAN_OBJ_5 (interrupts are off there). */
+void SSU_portCanRx(void)
+{
+    volatile struct MBOX *m = &ECanaMboxes.MBOX0 + SSU_MB_RX;
+    uint32_t mdl = m->MDL.all, mdh = m->MDH.all;
+    uint16_t i, d[8];
+    uint16_t dlc = (uint16_t)(m->MSGCTRL.all & 0xFUL);
+
+    if (dlc > 8u)
+        dlc = 8u;                                    /* DLC 9..15 means 8 bytes */
+    for (i = 0; i < 4u; i++) {
+        d[i]      = (uint16_t)((mdl >> (24u - 8u * i)) & 0xFFUL);
+        d[i + 4u] = (uint16_t)((mdh >> (24u - 8u * i)) & 0xFFUL);
+    }
+    SSU_onCanRx(m->MSGID.all & 0x1FFFFFFFUL, d, dlc);  /* only queues; work runs in SSU_task() */
 }

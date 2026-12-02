@@ -30,8 +30,8 @@ typedef enum
     CAN_OBJ_2,      // unused
     CAN_OBJ_3,      // RX  OTA_FLAG_ADDR          0x17B84 (ext) - OTA handshake / reset command
     CAN_OBJ_4,      // TX  OTA_RESPONSE_ADDR      0x67B84 (ext) - OTA acknowledge
-    CAN_OBJ_5,      // unused
-    CAN_OBJ_6,      // unused
+    CAN_OBJ_5,      // RX  SSU_CAN_ID(0)          0x0?7C84 (ext, masked) - shunt update commands (type 1..5)
+    CAN_OBJ_6,      // TX  SSU_ID_ACK / PROGRESS  0x067C84 / 0x077C84 (ext) - shunt update answers
     CAN_OBJ_7,      // unused
     CAN_OBJ_8,      // unused
     CAN_OBJ_9,      // TX  EEPROM_BROADCAST_ADDR  0x35  - EEPROM config broadcast, pages 1..5
@@ -129,5 +129,6 @@ void CAN_setupMessageObject(Mbox_obj_id_val st_obj_id, Uint32 set_msg_id, Uint8 
 //void CAN_Transmit(Uint32 base, Uint32 mailbox, const CAN_Message_t *msg);
 //bool CAN_Receive(Uint32 base, Uint32 mailbox, CAN_Message_t *msg);
 //bool CAN_MessageAvailable(Uint32 base, Uint32 mailbox);
+void CAN_setupAcceptMask(Mbox_obj_id_val obj, Uint32 lam);
 
 #endif /* HEADERS_BMS_CONTROLLER_CAN_H_ */

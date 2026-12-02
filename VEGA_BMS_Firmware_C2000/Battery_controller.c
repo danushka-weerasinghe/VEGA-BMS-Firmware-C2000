@@ -31,6 +31,7 @@
 #include "GBT_data.h"
 #include <soc_error_check.h>
 #include "ssu_port_vega_bms.h"
+#include "ssu_can_update.h"      /* SSU_CAN_ID(), SSU_ID_ACK for ECAN_CONFIG() */
 
 Uint16 count;
 
@@ -323,6 +324,12 @@ void main(void)
         }
     }
 #endif
+
+    {
+        Uint16 i;
+        for (i = 0; i < 5; i++)  INA229_data[i] = 0.0f;
+        for (i = 0; i < 10; i++) current_filt_buff[i] = 0;
+    }
 
     /*Initialization*/
     SYS_CONFIG();
@@ -738,7 +745,12 @@ CAN_setupMessageObject(CAN_OBJ_25, PUMP_RX_ADDR, NOMINAL_DLC,
                            RX_DIR, STD_FRAME);
     CAN_setupMessageObject(CAN_OBJ_27, BMS_CONFIG_UPDATE_ADDR, NOMINAL_DLC,
                            RX_DIR, STD_FRAME);
-
+    /* shunt firmware update (Sources/ssu_update): 2 mailboxes like OTA */
+    CAN_setupMessageObject(CAN_OBJ_5, SSU_CAN_ID(0), NOMINAL_DLC, RX_DIR,
+                           EXT_FRAME); /* 0x007C84 */
+    CAN_setupAcceptMask(CAN_OBJ_5, SSU_LAM_TYPE_BITS); /* + types 0..7 */
+    CAN_setupMessageObject(CAN_OBJ_6, SSU_ID_ACK, NOMINAL_DLC, TX_DIR,
+                           EXT_FRAME); /* ID set per frame */
 }
 
 /*
@@ -918,15 +930,18 @@ __interrupt void ecan1_inta_isr()
 {
     Uint8 status;
 //    Uint16 readBuffer[NOMINAL_DLC] = {0};
-    SSU_portCanIsrHook();
-    status = CAN_getInterruptCause();
-    switch(status)
-    {
+    while ((status = CAN_getInterruptCause()) != 0)
+    { /* CAN_OBJ_0 is TX only: 0 = nothing pending */
+        switch (status)
+        {
         case CAN_OBJ_3:
 //            chller_operation();
 //            CAN_readMessage(CAN_OBJ_3,readBuffer)
             update_BMS();
 //            BMS_Update_flag = 1;
+            break;
+        case CAN_OBJ_5:
+            SSU_portCanRx(); /* shunt update frame -> SSU queue */
             break;
         case CAN_OBJ_11:
             CAN_readMessage(CAN_OBJ_11, canMap.msg[CAN_OBJ_11].readData);
@@ -957,7 +972,7 @@ __interrupt void ecan1_inta_isr()
             PDU_setData_read_ODO(canMap.msg[CAN_OBJ_21].readData);
             chiller_rec_count++;
             break;
-    #if defined(CAN_PUMP)
+#if defined(CAN_PUMP)
         case CAN_OBJ_25:
             CAN_readMessage(CAN_OBJ_25, canMap.msg[CAN_OBJ_25].readData);
             pumpData_read(canMap.msg[CAN_OBJ_25].readData);
@@ -973,10 +988,12 @@ __interrupt void ecan1_inta_isr()
             break;
         default:
             break;
+        }
+        ECanaRegs.CANRMP.all = 1UL << status; /* write-1-to-clear: only this mailbox */
     }
-    SSU_portCanIsrHook();        /* frames that arrived while the switch ran */
-    CLEAR_INTERUPT_FLAGS();
+//    CLEAR_INTERUPT_FLAGS();
     ecana_interrupt_counter++;
+    PieCtrlRegs.PIEACK.all = PIEACK_GROUP9;
 }
 
 void setDebugCMD()
@@ -3527,7 +3544,7 @@ Uint16 ModRTU_CRC(volatile Uint16 buf[], int len)
         for (i = 8; i != 0; i--)
         {    // Loop over each bit
             if ((crc & 0x0001) != 0)
-            {      // If the LSB is set
+            {      // If the LSB is setcd
                 crc >>= 1;                    // Shift right and XOR 0xA001
                 crc ^= 0xA001;
             }

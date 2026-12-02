@@ -17,6 +17,10 @@
 #ifndef SSU_PORT_VEGA_BMS_H
 #define SSU_PORT_VEGA_BMS_H
 
+#define SSU_LAM_TYPE_BITS 0x00070000UL  /* types 0..7 accepted, filtered in software */
+#define SSU_MB_RX 5u
+#define SSU_MB_TX 6u
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,6 +35,7 @@ void SSU_portCanIsrHook(void);
 
 /* Protocol work; blocks ~3-6 s while the shunt is flashed (APPLY only). */
 void SSU_portTask(void);
+void SSU_portCanRx(void);
 
 #ifdef __cplusplus
 }

@@ -80,6 +80,10 @@ Uint8 CAN_getInterruptCause()
     {
         status = CAN_OBJ_3;
     }
+    if (ECanaRegs.CANRMP.bit.RMP5)
+    {
+        status = CAN_OBJ_5;
+    }
     if (ECanaRegs.CANRMP.bit.RMP11)
     {
         status = CAN_OBJ_11;
@@ -2153,5 +2157,31 @@ void read_CANData(Mbox_obj_id_val Obj_ID, Uint16* CANData)
         CANerrorCnt++;
     }
     removeBuffer(Obj_ID);
+}
+
+/*
+ * Acceptance mask for a receive mailbox already set up by CAN_setupMessageObject():
+ * MSGID.AME + LAMn (LAM bit 1 = don't care; LAMI 0 = IDE must match). Call it after
+ * CAN_setupMessageObject(), which writes MSGID.all = 0 and would clear AME.
+ * Control registers only through ECanaShadow (32-bit read / 32-bit write); called from
+ * ECAN_CONFIG() before the CAN interrupt is enabled, so the shared shadow is safe here.
+ */
+void CAN_setupAcceptMask(Mbox_obj_id_val obj, Uint32 lam)
+{
+    volatile struct MBOX *mb = &ECanaMboxes.MBOX0 + obj;
+    Uint32 bit = 1UL << obj;
+
+    EALLOW;
+    ECanaShadow.CANME.all = ECanaRegs.CANME.all;        /* MSGID/LAM only while the mailbox is off */
+    ECanaShadow.CANME.all &= ~bit;
+    ECanaRegs.CANME.all = ECanaShadow.CANME.all;
+
+    (&ECanaLAMRegs.LAM0 + obj)->all = lam;
+    mb->MSGID.bit.AME = 1;
+
+    ECanaShadow.CANME.all = ECanaRegs.CANME.all;
+    ECanaShadow.CANME.all |= bit;
+    ECanaRegs.CANME.all = ECanaShadow.CANME.all;
+    EDIS;
 }
 
