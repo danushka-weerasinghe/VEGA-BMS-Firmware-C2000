@@ -159,7 +159,7 @@ void CLEAR_INTERUPT_FLAGS()
 
     ECanaRegs.CANRMP.all = ECanaShadow.CANRMP.all;
 //    ecana_interrupt_counter++;
-    PieCtrlRegs.PIEACK.bit.ACK9 = 1;
+    PieCtrlRegs.PIEACK.all = PIEACK_GROUP9;
 }
 
 void CAN_setupMessageObject(Mbox_obj_id_val st_obj_id, Uint32 set_msg_id, Uint8 set_dlc,

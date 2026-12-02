@@ -32,6 +32,8 @@ typedef union {
 extern Uint16 volatile shuntCS_watchdog;
 extern Uint16 volatile request_code;
 extern Sci_data modbus_rx_data;
+extern Uint32 volatile shunt_frames_ok;
+extern Uint16 volatile shunt_rx_errors;
 
 /*Function defs*/
 
@@ -48,7 +50,8 @@ Uint16 RS485_Write(Uint16 *data, Uint16 length);
 Uint16 MODBUS_send(Uint16 function, Uint16 address);
 
 __interrupt void sciaRxFifoIsr(void);
-
 double read_MODBUS(void);
+static void shunt_rx_byte(Uint16 b);
+void shunt_rx_reset(void);
 
 #endif /* HEADERS_RS485_SHUNT_H_ */

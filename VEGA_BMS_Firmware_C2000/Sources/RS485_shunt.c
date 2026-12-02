@@ -205,69 +205,151 @@ double read_MODBUS(void)
 }
 
 //
-// sciaRxFifoIsr -
+// sciaRxFifoIsr - shunt frames, byte-wise 8-byte window with CRC check.
+// Finds the frame start by itself (any boot point, lost bytes, noise) and
+// clears SCI receive errors. Frame: 00 fn f0 f1 f2 f3 crcH crcL, fn 0..4.
 //
-__interrupt void
-sciaRxFifoIsr(void)
+
+#define SHUNT_FRAME_LEN 8u
+#define SHUNT_FN_MAX    4u
+
+static Uint16 shunt_win[SHUNT_FRAME_LEN];
+static Uint16 shunt_win_n = 0;
+
+Uint32 volatile shunt_frames_ok = 0;   /* good frames since boot */
+Uint16 volatile shunt_rx_errors = 0;   /* SCI RXERROR events */
+
+//__interrupt void
+//sciaRxFifoIsr(void)
+//{
+//    if (request_code)
+//    {
+//        for(Uint16 i=4;i<8;i++)
+//        {
+//            if (i == 6)
+//            {
+//                modbus_rx_buf[7]=SciaRegs.SCIRXBUF.all;  // Read data
+//            }
+//            else if (i == 7)
+//            {
+//                modbus_rx_buf[6]=SciaRegs.SCIRXBUF.all;  // Read data
+//            }
+//            else
+//            {
+//                modbus_rx_buf[i]=SciaRegs.SCIRXBUF.all;  // Read data
+//            }
+//
+//        }
+//        //check crc
+//        Uint16 crc = ModRTU_CRC(modbus_rx_buf, 8);
+//
+//        if (!crc)
+//        {
+//            modbus_rx_data.d_array.byte_0 = modbus_rx_buf[2];
+//            modbus_rx_data.d_array.byte_1 = modbus_rx_buf[3];
+//            modbus_rx_data.d_array.byte_2 = modbus_rx_buf[4];
+//            modbus_rx_data.d_array.byte_3 = modbus_rx_buf[5];
+//
+//            INA229_data[request_code-1] = modbus_rx_data.data_d;
+//            shuntCS_watchdog = 0;
+//        }
+//        else
+//        {
+//            shuntCS_watchdog++;
+//        }
+//        request_code = 0;
+//
+//    }
+//    else
+//    {
+//        for (Uint16 i = 0; i < 4; i++)
+//        {
+//            modbus_rx_buf[i] = SciaRegs.SCIRXBUF.all;  // Read data
+//        }
+//        request_code = ((modbus_rx_buf[1] & 0x00FF) | ((modbus_rx_buf[0] << 8) & 0xFF00));
+//
+//        if (request_code > 7)
+//        {
+//            request_code = 0;
+//        }
+//        else
+//        {
+//            request_code++;
+//        }
+//    }
+//
+//    SciaRegs.SCIFFRX.bit.RXFFOVRCLR=1;   // Clear Overflow flag
+//    SciaRegs.SCIFFRX.bit.RXFFINTCLR=1;   // Clear Interrupt flag
+//
+//    PieCtrlRegs.PIEACK.all|=0x100;       // Issue PIE ack
+//}
+
+static void shunt_rx_byte(Uint16 b)
 {
-    if (request_code)
+    Uint16 i;
+
+    if (shunt_win_n < SHUNT_FRAME_LEN)
     {
-        for(Uint16 i=4;i<8;i++)
-        {
-            if (i == 6)
-            {
-                modbus_rx_buf[7]=SciaRegs.SCIRXBUF.all;  // Read data
-            }
-            else if (i == 7)
-            {
-                modbus_rx_buf[6]=SciaRegs.SCIRXBUF.all;  // Read data
-            }
-            else
-            {
-                modbus_rx_buf[i]=SciaRegs.SCIRXBUF.all;  // Read data
-            }
-
-        }
-        //check crc
-        Uint16 crc = ModRTU_CRC(modbus_rx_buf, 8);
-
-        if (!crc)
-        {
-            modbus_rx_data.d_array.byte_0 = modbus_rx_buf[2];
-            modbus_rx_data.d_array.byte_1 = modbus_rx_buf[3];
-            modbus_rx_data.d_array.byte_2 = modbus_rx_buf[4];
-            modbus_rx_data.d_array.byte_3 = modbus_rx_buf[5];
-
-            INA229_data[request_code-1] = modbus_rx_data.data_d;
-            shuntCS_watchdog = 0;
-        }
-        else
-        {
-            shuntCS_watchdog++;
-        }
-        request_code = 0;
-
+        shunt_win[shunt_win_n++] = b;
+        if (shunt_win_n < SHUNT_FRAME_LEN)
+            return;                     /* window not full yet */
     }
     else
     {
-        for (Uint16 i = 0; i < 4; i++)
-        {
-            modbus_rx_buf[i] = SciaRegs.SCIRXBUF.all;  // Read data
-        }
-        request_code = ((modbus_rx_buf[1] & 0x00FF) | ((modbus_rx_buf[0] << 8) & 0xFF00));
-
-        if (request_code > 7)
-        {
-            request_code = 0;
-        }
-        else
-        {
-            request_code++;
-        }
+        for (i = 0; i < SHUNT_FRAME_LEN - 1; i++)
+            shunt_win[i] = shunt_win[i + 1];
+        shunt_win[SHUNT_FRAME_LEN - 1] = b;
     }
 
-    SciaRegs.SCIFFRX.bit.RXFFOVRCLR=1;   // Clear Overflow flag
-    SciaRegs.SCIFFRX.bit.RXFFINTCLR=1;   // Clear Interrupt flag
+    if (shunt_win[0] != 0 || shunt_win[1] > SHUNT_FN_MAX)
+        return;                         /* not a frame start */
 
-    PieCtrlRegs.PIEACK.all|=0x100;       // Issue PIE ack
+    if (ModRTU_CRC(shunt_win, 6) != ((shunt_win[6] << 8) | shunt_win[7]))
+        return;                         /* bad CRC: slide on */
+
+    modbus_rx_data.d_array.byte_0 = shunt_win[2];
+    modbus_rx_data.d_array.byte_1 = shunt_win[3];
+    modbus_rx_data.d_array.byte_2 = shunt_win[4];
+    modbus_rx_data.d_array.byte_3 = shunt_win[5];
+    INA229_data[shunt_win[1]] = modbus_rx_data.data_d;
+
+    shuntCS_watchdog = 0;
+    shunt_frames_ok++;
+    shunt_win_n = 0;                    /* next frame starts empty */
+}
+
+/*
+ * Clear SCI-A receive errors, drop the RX FIFO, empty the window.
+ * Call with the SCI-A RX interrupt off (or from the ISR itself).
+ */
+void shunt_rx_reset(void)
+{
+    SciaRegs.SCICTL1.bit.SWRESET = 0;   /* clears RXERROR, BRKDT, FE, OE */
+    SciaRegs.SCICTL1.bit.SWRESET = 1;
+    SciaRegs.SCIFFRX.bit.RXFIFORESET = 0;
+    SciaRegs.SCIFFRX.bit.RXFIFORESET = 1;
+    shunt_win_n = 0;
+}
+
+//
+// sciaRxFifoIsr - every byte through the sliding window
+//
+
+__interrupt void
+sciaRxFifoIsr(void)
+{
+    if (SciaRegs.SCIRXST.bit.RXERROR)
+    {
+        shunt_rx_errors++;
+        shunt_rx_reset();
+    }
+
+    while (SciaRegs.SCIFFRX.bit.RXFFST != 0)
+    {
+        shunt_rx_byte(SciaRegs.SCIRXBUF.all & 0x00FF);  /* drop FE/PE bits */
+    }
+
+    SciaRegs.SCIFFRX.bit.RXFFOVRCLR = 1;   // Clear Overflow flag
+    SciaRegs.SCIFFRX.bit.RXFFINTCLR = 1;   // Clear Interrupt flag
+    PieCtrlRegs.PIEACK.all = PIEACK_GROUP9; // SCI-A RX is PIE group 9
 }

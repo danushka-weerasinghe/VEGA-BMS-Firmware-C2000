@@ -30,6 +30,7 @@
 #include <Pump_PWM.h>
 #include "GBT_data.h"
 #include <soc_error_check.h>
+#include "ssu_port_vega_bms.h"
 
 Uint16 count;
 
@@ -325,6 +326,7 @@ void main(void)
 
     /*Initialization*/
     SYS_CONFIG();
+    SSU_portInit();
     CONFIG_Gpio();
     ADC_CONFIG();
     RS485_ReceiverEn;
@@ -373,6 +375,9 @@ void main(void)
 
     for (;;)
     {
+
+        SSU_portTask();                 /* shunt update over CAN: idle = a few us */
+
         if (pending_eeprom_save_param != 0)
         {
             save_parameter_to_eeprom(); // Safely executes the 10ms delay here
@@ -913,6 +918,7 @@ __interrupt void ecan1_inta_isr()
 {
     Uint8 status;
 //    Uint16 readBuffer[NOMINAL_DLC] = {0};
+    SSU_portCanIsrHook();
     status = CAN_getInterruptCause();
     switch(status)
     {
@@ -968,10 +974,9 @@ __interrupt void ecan1_inta_isr()
         default:
             break;
     }
-
+    SSU_portCanIsrHook();        /* frames that arrived while the switch ran */
     CLEAR_INTERUPT_FLAGS();
     ecana_interrupt_counter++;
-//    PieCtrlRegs.PIEACK.bit.ACK9 = 1;
 }
 
 void setDebugCMD()
