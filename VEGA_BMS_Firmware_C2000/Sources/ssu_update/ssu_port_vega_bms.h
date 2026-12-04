@@ -9,7 +9,7 @@
  *       #include "ssu_port_vega_bms.h"           with the other includes
  *       SSU_portInit();                          in main(), right after SYS_CONFIG()
  *       SSU_portTask();                          in the main for(;;) loop
- *       SSU_portCanIsrHook();                    FIRST line of ecan1_inta_isr()
+ *       SSU_portCanRx();                         ecan1_inta_isr(), case CAN_OBJ_5.
  *
  * Files to add to the CCS project: bms_boot.c, ssu_can_update.c, ssu_port_vega_bms.c
  * (and the .h files next to them). The linker file does not change.
@@ -27,11 +27,6 @@ extern "C" {
 
 /* Mailbox setup (eCAN-A, after ECAN_CONFIG), RS485 driver, update module. */
 void SSU_portInit(void);
-
-/* Copy the shunt-update CAN frames out of their mailboxes. Must run at the very
- * top of ecan1_inta_isr(), BEFORE CLEAR_INTERUPT_FLAGS() (which clears every
- * pending mailbox, including these). */
-void SSU_portCanIsrHook(void);
 
 /* Protocol work; blocks ~3-6 s while the shunt is flashed (APPLY only). */
 void SSU_portTask(void);

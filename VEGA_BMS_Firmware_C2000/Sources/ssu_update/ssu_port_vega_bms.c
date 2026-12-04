@@ -30,6 +30,7 @@
 #include "bms_boot.h"
 #include "ssu_can_update.h"
 #include "ssu_port_vega_bms.h"
+#if (SHUNT_FLASH_EN == 1)
 
 /* ------------------------------------------------------------------ config */
 #define SSU_RX_MB_COUNT     (sizeof(rx_mb) / sizeof(rx_mb[0]))
@@ -292,3 +293,4 @@ void SSU_portCanRx(void)
     }
     SSU_onCanRx(m->MSGID.all & 0x1FFFFFFFUL, d, dlc);  /* only queues; work runs in SSU_task() */
 }
+#endif /* SHUNT_FLASH_EN */

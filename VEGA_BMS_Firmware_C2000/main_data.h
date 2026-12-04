@@ -236,6 +236,7 @@
 //#define SCI_CHILLER
 //#define CAN_PUMP
 #define PWM_PUMP
+#define SHUNT_FLASH_EN          1 // shunt (SSU824) firmware update over CAN, Sources/ssu_update
 
 #elif defined(ETX_12_kWH)       // Cell Arrangment 22S 1P - REPT Cells - 11 cell Per each IC
 
@@ -318,6 +319,16 @@
 //#define CAN_PUMP
 //#define PWM_PUMP
 
+#endif
+
+
+/* shunt (SSU824) firmware update over CAN (Sources/ssu_update, CAN 0x0n7C84,
+ * mailboxes CAN_OBJ_5 / CAN_OBJ_6). Off for every build that does not set it. */
+#ifndef SHUNT_FLASH_EN
+#define SHUNT_FLASH_EN          0
+#endif
+#if (SHUNT_FLASH_EN == 1) && !defined(shunt_CS)
+#error "SHUNT_FLASH_EN 1 needs the RS485 shunt (shunt_CS)"
 #endif
 
 /*

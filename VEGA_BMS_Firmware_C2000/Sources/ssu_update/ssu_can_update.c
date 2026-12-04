@@ -1,6 +1,9 @@
 /*
  * ssu_can_update.c - CAN -> RAM -> RS485 update of the shunt. See ssu_can_update.h.
  */
+#include "DSP28x_Project.h"
+#include "main_data.h"
+#if (SHUNT_FLASH_EN == 1)
 #include "ssu_can_update.h"
 
 /* Image buffer: one byte per word (C28x has no 8-bit type), 7680 words.
@@ -260,3 +263,5 @@ uint16_t SSU_isBusy(void)
 {
     return (state == SSU_S_FLASHING) ? 1u : 0u;
 }
+
+#endif /* SHUNT_FLASH_EN */

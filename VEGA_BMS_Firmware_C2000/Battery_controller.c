@@ -30,9 +30,10 @@
 #include <Pump_PWM.h>
 #include "GBT_data.h"
 #include <soc_error_check.h>
+#if (SHUNT_FLASH_EN == 1)
 #include "ssu_port_vega_bms.h"
 #include "ssu_can_update.h"      /* SSU_CAN_ID(), SSU_ID_ACK for ECAN_CONFIG() */
-
+#endif
 Uint16 count;
 
 //
@@ -333,7 +334,9 @@ void main(void)
 
     /*Initialization*/
     SYS_CONFIG();
+#if (SHUNT_FLASH_EN == 1)
     SSU_portInit();
+#endif
     CONFIG_Gpio();
     ADC_CONFIG();
     RS485_ReceiverEn;
@@ -382,9 +385,9 @@ void main(void)
 
     for (;;)
     {
-
+#if (SHUNT_FLASH_EN == 1)
         SSU_portTask();                 /* shunt update over CAN: idle = a few us */
-
+#endif
         if (pending_eeprom_save_param != 0)
         {
             save_parameter_to_eeprom(); // Safely executes the 10ms delay here
@@ -745,12 +748,14 @@ CAN_setupMessageObject(CAN_OBJ_25, PUMP_RX_ADDR, NOMINAL_DLC,
                            RX_DIR, STD_FRAME);
     CAN_setupMessageObject(CAN_OBJ_27, BMS_CONFIG_UPDATE_ADDR, NOMINAL_DLC,
                            RX_DIR, STD_FRAME);
+#if (SHUNT_FLASH_EN == 1)
     /* shunt firmware update (Sources/ssu_update): 2 mailboxes like OTA */
     CAN_setupMessageObject(CAN_OBJ_5, SSU_CAN_ID(0), NOMINAL_DLC, RX_DIR,
                            EXT_FRAME); /* 0x007C84 */
     CAN_setupAcceptMask(CAN_OBJ_5, SSU_LAM_TYPE_BITS); /* + types 0..7 */
     CAN_setupMessageObject(CAN_OBJ_6, SSU_ID_ACK, NOMINAL_DLC, TX_DIR,
                            EXT_FRAME); /* ID set per frame */
+#endif
 }
 
 /*
@@ -940,9 +945,11 @@ __interrupt void ecan1_inta_isr()
             update_BMS();
 //            BMS_Update_flag = 1;
             break;
+#if (SHUNT_FLASH_EN == 1)
         case CAN_OBJ_5:
             SSU_portCanRx(); /* shunt update frame -> SSU queue */
             break;
+#endif
         case CAN_OBJ_11:
             CAN_readMessage(CAN_OBJ_11, canMap.msg[CAN_OBJ_11].readData);
             PDU_setData_read_EVCC(canMap.msg[CAN_OBJ_11].readData);

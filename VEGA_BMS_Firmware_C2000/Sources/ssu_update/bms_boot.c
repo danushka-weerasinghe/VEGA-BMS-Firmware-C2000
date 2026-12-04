@@ -14,6 +14,9 @@
  *     't' (0x74) 00 40 'F'          READ_PAGE     -> 14 <64 bytes> 10
  *     'Q' (0x51)                    LEAVE         -> 14 10, app starts ~16 ms later
  */
+#include "DSP28x_Project.h"
+#include "main_data.h"
+#if (SHUNT_FLASH_EN == 1)
 #include "bms_boot.h"
 
 #define STK_INSYNC   0x14u
@@ -303,3 +306,5 @@ BMSB_Result BMSB_update(const BMSB_Image *img, uint32_t timeout_ms, BMSB_Progres
         return r;
     return BMSB_flash(img, progress);
 }
+
+#endif /* SHUNT_FLASH_EN */
